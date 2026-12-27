@@ -335,7 +335,8 @@ impl RegretParams {
     /// Discounted CFR with pruning
     ///
     /// A slight modification of DCFRs parameters that allows pruning negative regret actions. (α:
-    /// 1.5, β: 0.5, γ: 2)
+    /// 1.5, β: 0.5, γ: 2) Only [`LazySolver`][crate::LazySolver] prunes, and its convergence with
+    /// pruning is tested but not proven.
     #[must_use]
     pub fn dcfr_prune() -> Self {
         RegretParams {

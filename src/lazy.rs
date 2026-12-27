@@ -324,8 +324,8 @@ where
         LazySolver {
             table: [Table::default(), Table::default()],
             iter: 0,
-            // regret-based pruning stays sound only when negative cumulative regret grows
-            // sub-linearly, i.e. when the negative-regret discount β < 1; a zero swing disarms it.
+            // pruning has no convergence proof under sampling. it is armed only when β < 1, which keeps
+            // negative regret, and so the skips, growing sub-linearly; a zero swing disarms it
             swing: if params.neg_regret < 1.0 {
                 max_payoff - min_payoff
             } else {
@@ -801,7 +801,7 @@ mod tests {
     }
 
     #[test]
-    fn pruning_params_stay_sound() {
+    fn pruning_converges_on_pennies() {
         // dcfr_prune lets negative regret persist, giving long skip horizons -- the regime where
         // regret-based pruning is most active. It must still converge to the equilibrium.
         let mut solver = LazySolver::with_params(RegretParams::dcfr_prune(), -1.0, 1.0);
