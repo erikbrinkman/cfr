@@ -1468,6 +1468,71 @@ mod tests {
         }
     }
 
+    /// Player two goes straight to player one's "main" choice, or on through "mid" to "deep". Player
+    /// one's choices are worth 1 or 0.
+    #[derive(Debug, Clone, Copy)]
+    enum Remote {
+        Start,
+        Mid,
+        Main,
+        Deep,
+        Done(f64),
+    }
+
+    impl Game for Remote {
+        type Action = usize;
+        type Infoset = &'static str;
+        type ChanceInfoset = Infallible;
+        type Chance = Infallible;
+        type Player = Remote;
+
+        fn into_node(self) -> NodeType<Self> {
+            match self {
+                Remote::Start => NodeType::Player(PlayerNum::Two, "start", self),
+                Remote::Mid => NodeType::Player(PlayerNum::Two, "mid", self),
+                Remote::Main => NodeType::Player(PlayerNum::One, "main", self),
+                Remote::Deep => NodeType::Player(PlayerNum::One, "deep", self),
+                Remote::Done(payoff) => NodeType::Terminal(payoff),
+            }
+        }
+    }
+
+    impl Moves<Remote> for Remote {
+        fn len(&self) -> usize {
+            2
+        }
+        fn action(&self, index: usize) -> usize {
+            index
+        }
+        fn apply(&self, index: usize) -> Remote {
+            match (self, index) {
+                (Remote::Start, 0) => Remote::Main,
+                (Remote::Start, _) => Remote::Mid,
+                (Remote::Mid, 0) | (Remote::Main | Remote::Deep, 1) => Remote::Done(0.0),
+                (Remote::Mid, _) => Remote::Deep,
+                (Remote::Main | Remote::Deep, _) => Remote::Done(1.0),
+                (Remote::Done(_), _) => unreachable!(),
+            }
+        }
+    }
+
+    // "deep" is reached with positive probabilities whose product underflows to zero
+    #[test]
+    fn regret_survives_underflowed_reach() {
+        let game = GameTree::from_game(Remote::Start).unwrap();
+        let tiny = [(0, 1.0), (1, 1e-200)];
+        let strat = game
+            .from_named([
+                [
+                    ("main", [(0, 0.0), (1, 1.0)]),
+                    ("deep", [(0, 0.5), (1, 0.5)]),
+                ],
+                [("start", tiny), ("mid", tiny)],
+            ])
+            .unwrap();
+        assert_eq!(strat.get_info().player_regret(PlayerNum::One), 1.0);
+    }
+
     #[test]
     fn truncate_keeps_infoset_when_nothing_clears_threshold() {
         let game = create_game();

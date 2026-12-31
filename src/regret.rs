@@ -121,7 +121,11 @@ fn optimal_deviations<const PLAYER_ONE: bool>(
         }
 
         // set the max utility of playing to reach an infoset
-        infosets[info].max_utility = payoffs.into_iter().reduce(f64::max).unwrap() / total_reach;
+        // (left at zero when the reach underflowed, since zero over zero would poison the result)
+        if total_reach > 0.0 {
+            infosets[info].max_utility =
+                payoffs.into_iter().reduce(f64::max).unwrap() / total_reach;
+        }
     }
     next_infoset_search::<PLAYER_ONE>(start, &mut search_queue, &infosets, chance_info, strat_info)
 }
