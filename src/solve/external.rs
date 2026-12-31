@@ -10,8 +10,10 @@ use super::multinomial;
 use crate::{ChanceInfoset, Node, Player, PlayerInfoset, PlayerNum, SolveError, SolveParams};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use std::cell::UnsafeCell;
+use std::mem;
 #[cfg(debug_assertions)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A cell granting unsynchronized, unchecked access to its contents
 ///
@@ -59,8 +61,8 @@ impl<T> InfoCell<T> {
 
     /// Borrow the contents shared, unchecked.
     ///
-    /// SAFETY: used only for opponent infosets, which are read but never written during a sweep, so
-    /// concurrent shared reads never alias a `&mut`.
+    /// SAFETY: used only for opponent infosets, which are written only through atomics during a sweep,
+    /// so concurrent shared borrows never alias a `&mut`.
     fn borrow(&self) -> &T {
         unsafe { &*self.cell.get() }
     }
@@ -92,6 +94,8 @@ struct CachedInfoset {
     base_log_pos: f64,
     /// The global `cum_log_neg` at this infoset's last cumulative-regret catch-up (lazy mode)
     base_log_neg: f64,
+    /// Average-strategy weight, as `f64` bits, sampled since the current strategy was set
+    pending: AtomicU64,
 }
 
 impl CachedInfoset {
@@ -101,6 +105,7 @@ impl CachedInfoset {
             reg: RegretInfoset::new(num_actions),
             base_log_pos: 0.0,
             base_log_neg: 0.0,
+            pending: AtomicU64::new(0.0_f64.to_bits()),
         }
     }
 
@@ -111,6 +116,40 @@ impl CachedInfoset {
     /// same infoset draws the same way within a sweep.
     fn sample(&self, key: SampleKey, infoset: u32) -> usize {
         multinomial::sample(&mut key.player_rng(infoset), self.reg.strat())
+    }
+
+    /// Count a sampled visit toward this player's average strategy
+    ///
+    /// The average must weight each iteration's strategy by this player's own reach alone. A sweep in
+    /// which this player is sampled reaches the infoset with just that probability (times a constant),
+    /// because the other player's actions are all explored. In this player's own sweep a visit also
+    /// depends on the other player's current strategy, which would bias the average.
+    ///
+    /// Every visit in a sweep adds the same weight, so the total doesn't depend on thread scheduling.
+    fn record_sampled(&self, weight: f64) {
+        let mut bits = self.pending.load(Ordering::Relaxed);
+        while let Err(current) = self.pending.compare_exchange_weak(
+            bits,
+            (f64::from_bits(bits) + weight).to_bits(),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            bits = current;
+        }
+    }
+
+    /// Fold the pending weight into the average strategy, before the current strategy changes
+    fn flush_average(&mut self) {
+        let weight = f64::from_bits(mem::take(self.pending.get_mut()));
+        for action in &mut *self.reg.actions {
+            action.cum_strat += action.strat() * weight;
+        }
+    }
+
+    /// Convert this into its average strategy
+    fn into_avg_strat(mut self) -> Box<[f64]> {
+        self.flush_average();
+        self.reg.into_avg_strat()
     }
 
     /// Apply the deferred cumulative-regret discount for the iterations since the last catch-up
@@ -133,28 +172,24 @@ impl CachedInfoset {
         self.base_log_neg = target_log_neg;
     }
 
-    /// Fold this iteration's per-action utilities into cumulative regret and the average strategy
+    /// Fold this iteration's per-action utilities into cumulative regret
     ///
-    /// Shared tail of [`visit_lazy`] and [`finish_visit`]: `util_for(action, prob)` yields each
+    /// Shared tail of [`visit_lazy`] and [`finish_visit`]: `util_for(action)` yields each
     /// action's expected utility -- computed inline by recursing (serial solver) or read back from
     /// the pre-forked subtree results (parallel solver). The infoset must already be caught up.
     fn accumulate_visit(
         &mut self,
         lazy: &LazyState,
         discounts: &Discounts,
-        reach: f64,
-        util_for: impl Fn(usize, f64) -> f64,
+        util_for: impl Fn(usize) -> f64,
     ) -> f64 {
-        // the average accumulates this player's own strategy weighted by reach times the deferred
-        // lazy weight `t^γ` (the normalizer cancels at the end)
-        let avg_weight = reach * lazy.strat_weight;
+        self.flush_average();
         let mut expected = 0.0;
         for (idx, action) in self.reg.actions.iter_mut().enumerate() {
             let prob = action.strat();
-            let util = util_for(idx, prob);
+            let util = util_for(idx);
             expected += prob * util;
             action.add_regret(util);
-            action.cum_strat += prob * avg_weight;
         }
         for action in &mut *self.reg.actions {
             action.add_regret(-expected);
@@ -173,28 +208,19 @@ impl CachedInfoset {
         player: &Player,
         lazy: &LazyState,
         discounts: &Discounts,
-        reach: f64,
-        rec: impl Fn(&Node, f64) -> f64,
+        rec: impl Fn(&Node) -> f64,
     ) -> f64 {
         // bring cumulative regret up to the start of this iteration
         self.catch_up(lazy.cum_log_pos, lazy.cum_log_neg);
-        self.accumulate_visit(lazy, discounts, reach, |idx, prob| {
-            rec(&player.actions[idx], reach * prob)
-        })
+        self.accumulate_visit(lazy, discounts, |idx| rec(&player.actions[idx]))
     }
 
     /// Finish an active-player visit from already-computed child utilities
     ///
     /// `utils` holds one subtree utility per action, in order. The infoset must already be caught up;
     /// unlike [`visit_lazy`] this does not catch up.
-    fn finish_visit(
-        &mut self,
-        lazy: &LazyState,
-        discounts: &Discounts,
-        reach: f64,
-        utils: &[f64],
-    ) -> f64 {
-        self.accumulate_visit(lazy, discounts, reach, |idx, _prob| utils[idx])
+    fn finish_visit(&mut self, lazy: &LazyState, discounts: &Discounts, utils: &[f64]) -> f64 {
+        self.accumulate_visit(lazy, discounts, |idx| utils[idx])
     }
 
     /// Catch the infoset up through iteration `it` and return its regret-bound contribution
@@ -231,8 +257,7 @@ struct LazyState {
 
 /// The invariant context of one external-sampling sweep.
 ///
-/// Passed by shared reference so each recursive call takes only the node, reach, and sampling key
-/// that actually change as the walk descends.
+/// Passed by shared reference so each recursive call takes only what changes as the walk descends.
 struct Sweep<'a> {
     chance_infosets: &'a [SampledChance],
     active_player_infosets: &'a [InfoCell<CachedInfoset>],
@@ -250,14 +275,14 @@ impl Sweep<'_> {
             info_cell.clear_visited();
         }
         if parallel {
-            self.parallel::<FIRST>(start, 0, 1.0, key);
+            self.parallel::<FIRST>(start, 0, key);
         } else {
-            self.serial::<FIRST>(start, 1.0, key);
+            self.serial::<FIRST>(start, key);
         }
     }
 
     /// Serial external-sampling walk from `node`, updating infosets in place on the way up.
-    fn serial<const FIRST: bool>(&self, node: &Node, reach: f64, key: SampleKey) -> f64 {
+    fn serial<const FIRST: bool>(&self, node: &Node, key: SampleKey) -> f64 {
         match node {
             Node::Terminal(payoff) => {
                 if FIRST {
@@ -269,25 +294,24 @@ impl Sweep<'_> {
             Node::Chance(chance) => {
                 let next =
                     self.chance_infosets[chance.infoset].sample(&mut key.chance_rng(chance.infoset as u32));
-                self.serial::<FIRST>(&chance.outcomes[next], reach, key)
+                self.serial::<FIRST>(&chance.outcomes[next], key)
             }
             Node::Player(player) => match (player.num, FIRST) {
                 (PlayerNum::One, true) | (PlayerNum::Two, false) => {
                     let info_cell = &self.active_player_infosets[player.infoset];
                     #[cfg(debug_assertions)]
                     info_cell.mark_visited();
-                    info_cell.borrow_mut().visit_lazy(
-                        player,
-                        self.lazy,
-                        self.discounts,
-                        reach,
-                        |next, child_reach| self.serial::<FIRST>(next, child_reach, key),
-                    )
+                    info_cell
+                        .borrow_mut()
+                        .visit_lazy(player, self.lazy, self.discounts, |next| {
+                            self.serial::<FIRST>(next, key)
+                        })
                 }
                 (PlayerNum::Two, true) | (PlayerNum::One, false) => {
                     let info = self.external_player_infosets[player.infoset].borrow();
+                    info.record_sampled(self.lazy.strat_weight);
                     let next = &player.actions[info.sample(key, player.infoset as u32)];
-                    self.serial::<FIRST>(next, reach, key)
+                    self.serial::<FIRST>(next, key)
                 }
             },
         }
@@ -299,13 +323,7 @@ impl Sweep<'_> {
     /// The action subtrees of an active node touch disjoint infosets (see [`InfoCell`]), so they run
     /// in parallel without synchronization; `depth` counts the active forks already taken, bounding
     /// spawned tasks to roughly `branching`^`fork_depth`.
-    fn parallel<const FIRST: bool>(
-        &self,
-        node: &Node,
-        depth: u32,
-        reach: f64,
-        key: SampleKey,
-    ) -> f64 {
+    fn parallel<const FIRST: bool>(&self, node: &Node, depth: u32, key: SampleKey) -> f64 {
         match node {
             Node::Terminal(payoff) => {
                 if FIRST {
@@ -317,40 +335,34 @@ impl Sweep<'_> {
             Node::Chance(chance) => {
                 let next =
                     self.chance_infosets[chance.infoset].sample(&mut key.chance_rng(chance.infoset as u32));
-                self.parallel::<FIRST>(&chance.outcomes[next], depth, reach, key)
+                self.parallel::<FIRST>(&chance.outcomes[next], depth, key)
             }
             Node::Player(player) => match (player.num, FIRST) {
                 (PlayerNum::One, true) | (PlayerNum::Two, false) => {
                     if depth >= self.fork_depth {
-                        return self.serial::<FIRST>(node, reach, key);
+                        return self.serial::<FIRST>(node, key);
                     }
                     let info_cell = &self.active_player_infosets[player.infoset];
                     #[cfg(debug_assertions)]
                     info_cell.mark_visited();
-                    // catch up and snapshot the per-action reach weights before the fork, so no borrow
-                    // of this infoset is held across the parallel section
-                    let reaches: Vec<f64> = {
-                        let info = info_cell.borrow_mut();
-                        info.catch_up(self.lazy.cum_log_pos, self.lazy.cum_log_neg);
-                        info.reg
-                            .strat()
-                            .map(|prob| reach * f64::from(prob))
-                            .collect()
-                    };
+                    // catch up before the fork, so no borrow of this infoset is held across the parallel
+                    // section
+                    info_cell
+                        .borrow_mut()
+                        .catch_up(self.lazy.cum_log_pos, self.lazy.cum_log_neg);
                     let utils: Vec<f64> = (0..player.actions.len())
                         .into_par_iter()
-                        .map(|idx| {
-                            self.parallel::<FIRST>(&player.actions[idx], depth + 1, reaches[idx], key)
-                        })
+                        .map(|idx| self.parallel::<FIRST>(&player.actions[idx], depth + 1, key))
                         .collect();
                     info_cell
                         .borrow_mut()
-                        .finish_visit(self.lazy, self.discounts, reach, &utils)
+                        .finish_visit(self.lazy, self.discounts, &utils)
                 }
                 (PlayerNum::Two, true) | (PlayerNum::One, false) => {
                     let info = self.external_player_infosets[player.infoset].borrow();
+                    info.record_sampled(self.lazy.strat_weight);
                     let next = &player.actions[info.sample(key, player.infoset as u32)];
-                    self.parallel::<FIRST>(next, depth, reach, key)
+                    self.parallel::<FIRST>(next, depth, key)
                 }
             },
         }
@@ -457,7 +469,7 @@ pub(crate) fn solve_external_single(
         let strats = [player_one, player_two].map(|player| {
             Vec::from(player)
                 .into_iter()
-                .flat_map(|info| Vec::from(info.into_inner().reg.into_avg_strat()))
+                .flat_map(|info| Vec::from(info.into_inner().into_avg_strat()))
                 .collect()
         });
         ([reg_one, reg_two], strats)
@@ -483,24 +495,14 @@ mod tests {
         use std::cell::RefCell;
 
         impl CachedInfoset {
-            /// Accumulate this iteration's counterfactual regret and average strategy (eager)
-            ///
-            /// `reach` is the active player's own reach probability to this infoset (the product of
-            /// their action probabilities along the path); the average strategy accumulates this
-            /// player's strategy weighted by `reach`.
-            fn recurse_active(
-                &mut self,
-                player: &Player,
-                reach: f64,
-                rec: impl Fn(&Node, f64) -> f64,
-            ) -> f64 {
+            /// Accumulate this iteration's counterfactual regret (eager)
+            fn recurse_active(&mut self, player: &Player, rec: impl Fn(&Node) -> f64) -> f64 {
                 let mut expected = 0.0;
                 for (next, action) in player.actions.iter().zip(self.reg.actions.iter_mut()) {
                     let prob = action.strat();
-                    let util = rec(next, reach * prob);
+                    let util = rec(next);
                     expected += prob * util;
                     action.add_regret(util);
-                    action.cum_strat += prob * reach;
                 }
                 // account for only adding utility to cum_regret
                 for action in &mut *self.reg.actions {
@@ -522,7 +524,6 @@ mod tests {
             chance_infosets: &[SampledChance],
             active_player_infosets: &[RefCell<CachedInfoset>],
             external_player_infosets: &[RefCell<CachedInfoset>],
-            reach: f64,
             key: SampleKey,
         ) -> f64 {
             match node {
@@ -541,7 +542,6 @@ mod tests {
                         chance_infosets,
                         active_player_infosets,
                         external_player_infosets,
-                        reach,
                         key,
                     )
                 }
@@ -549,21 +549,21 @@ mod tests {
                     (PlayerNum::One, true) | (PlayerNum::Two, false) => active_player_infosets
                         [player.infoset]
                         .borrow_mut()
-                        .recurse_active(player, reach, |next, child_reach| {
+                        .recurse_active(player, |next| {
                             recurse_regret::<FIRST>(
                                 next,
                                 chance_infosets,
                                 active_player_infosets,
                                 external_player_infosets,
-                                child_reach,
                                 key,
                             )
                         }),
-                    // the opponent is only sampled here -- their average strategy is accumulated during
-                    // their own sweep, so the active player's reach carries through unchanged
                     (PlayerNum::One, false) | (PlayerNum::Two, true) => {
                         let next = {
-                            let info = external_player_infosets[player.infoset].borrow();
+                            let mut info = external_player_infosets[player.infoset].borrow_mut();
+                            for action in &mut *info.reg.actions {
+                                action.cum_strat += action.strat();
+                            }
                             &player.actions[info.sample(key, player.infoset as u32)]
                         };
                         recurse_regret::<FIRST>(
@@ -571,7 +571,6 @@ mod tests {
                             chance_infosets,
                             active_player_infosets,
                             external_player_infosets,
-                            reach,
                             key,
                         )
                     }
@@ -629,14 +628,12 @@ mod tests {
             let [mut reg_one, mut reg_two] = [f64::INFINITY; 2];
             for it in 1..=max_iter {
                 let check = should_check(it, max_iter, check_interval);
-                // each player accumulates its own regret and average strategy during its own sweep, then
-                // advances; the two sweeps sample independently via distinct sweep ids in the key
+                // distinct sweep ids in the key make the two sweeps sample independently
                 recurse_regret::<true>(
                     start,
                     &chance_infosets,
                     &player_one,
                     &player_two,
-                    1.0,
                     SampleKey::new(seed, it, 0),
                 );
                 let discounts = Discounts::new(params, it, it);
@@ -647,7 +644,6 @@ mod tests {
                     &chance_infosets,
                     &player_two,
                     &player_one,
-                    1.0,
                     SampleKey::new(seed, it, 1),
                 );
                 reg_two = advance_player(&mut player_two, &discounts, check);
