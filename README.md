@@ -18,7 +18,7 @@ Usage
 To use the library part of this crate, add the following to your `Cargo.toml`.
 ```toml
 [dependencies]
-cfr = { version = "0.5.0", default-features = false }
+cfr = { version = "0.7", default-features = false }
 ```
 
 Then implement
@@ -145,7 +145,6 @@ The gambit format follows the standard [gambit extensive form game
 format](https://gambitproject.readthedocs.io/en/v16.0.2/formats.html), with
 some mild restrictions.
 
-- Gambit specifies that actions are optional, but this requires every player and chance node specifies thier actions.
 - Actions must be unique, and there are some very mild restrictions on
   non-conflicting information set names (See [duplicate infosets](#duplicate-infosets)).
 - The gambit format allows for arbitrary player, non-constant-sum extensive
@@ -193,19 +192,19 @@ detailed errors regarding the parsing failure, try rerunning again with
 
 ### Duplicate Infosets
 
-Gambit `.efg` files don't require naming infosets, but `cfr` requires string
-names for every infoset. It will default to useing the string version of the
-infoset number, but this will fail if that infoset name is already taken. For
+The output names each infoset by its label, so this fails when two different
+infosets of one player share a label, including two that are both left empty. For
 example:
 
 ```
 ...
-p 1 1 "2" { ... } 0
-p 1 2 { ... } 0
+p "" 1 1 "" { ... } 0
+p "" 1 2 "" { ... } 0
 ...
 ```
 
-will throw this error as long as a name for infoset 2 isn't defined elsewhere.
+Give every infoset its own label, or pass `--infoset-numbers` to name them by
+their number instead.
 
 ### Constant Sum
 
